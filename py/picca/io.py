@@ -22,7 +22,7 @@ import warnings
 from multiprocessing import Pool
 
 from .utils import userprint
-from .data import Delta, QSO
+from .data import Delta, QSO, DeltaDisp
 from .pk1d.prep_pk1d import exp_diff, spectral_resolution
 from .pk1d.prep_pk1d import spectral_resolution_desi
 
@@ -245,7 +245,7 @@ def read_blinding(in_dir):
     return blinding
 
 
-def read_delta_file(filename, z_min_qso=0, z_max_qso=10, rebin_factor=None):
+def read_delta_file(filename, z_min_qso=0, z_max_qso=10, rebin_factor=None, disp=False):
     """Extracts deltas from a single file.
     Args:
         filename: str
@@ -265,9 +265,15 @@ def read_delta_file(filename, z_min_qso=0, z_max_qso=10, rebin_factor=None):
     hdul = fitsio.FITS(filename)
     # If there is an extension called lambda format is image
     if 'LAMBDA' in hdul:
-        deltas = Delta.from_image(hdul, z_min_qso=z_min_qso, z_max_qso=z_max_qso)
+        if disp:
+            deltas = DeltaDisp.from_image(hdul, z_min_qso=z_min_qso, z_max_qso=z_max_qso)
+        else:
+            deltas = Delta.from_image(hdul, z_min_qso=z_min_qso, z_max_qso=z_max_qso)
     else:
-        deltas = [Delta.from_fitsio(hdu) for hdu in hdul[1:] if z_min_qso<hdu.read_header()['Z']<z_max_qso]
+        if disp:
+            deltas = [DeltaDisp.from_fitsio(hdu) for hdu in hdul[1:] if z_min_qso<hdu.read_header()['Z']<z_max_qso]
+        else:
+            deltas = [Delta.from_fitsio(hdu) for hdu in hdul[1:] if z_min_qso<hdu.read_header()['Z']<z_max_qso]
 
 # Rebin
     if rebin_factor is not None:
@@ -301,7 +307,8 @@ def read_deltas(in_dir,
                 nproc=None,
                 rebin_factor=None,
                 z_min_qso=0,
-                z_max_qso=10):
+                z_max_qso=10,
+                disp=False):
     """Reads deltas and computes their redshifts.
 
     Fills the fields delta.z and multiplies the weights by
@@ -363,7 +370,7 @@ def read_deltas(in_dir,
     if rebin_factor is not None:
         userprint(f"Rebinning deltas by a factor of {rebin_factor}\n")
 
-    arguments = [(f, z_min_qso, z_max_qso, rebin_factor) for f in files]
+    arguments = [(f, z_min_qso, z_max_qso, rebin_factor, disp) for f in files]
     pool = Pool(processes=nproc)
     results = pool.starmap(read_delta_file, arguments)
     pool.close()

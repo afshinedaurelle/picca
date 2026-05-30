@@ -673,3 +673,364 @@ class Delta(QSO):
         self.log_lambda = np.log10(new_wave[mask])
         self.delta = binned_delta[mask]
         self.weights = binned_weight[mask]
+
+
+class DeltaDisp(Delta):
+    """Class to represent the displaced delta field for BAO dispersion compensation.
+
+    This class inherits from Delta and adds displaced-field parameters used to
+    store the natural BAO dispersion compensation information.
+
+    Attributes:
+        ## Inherits from Delta ##
+        z_disp: float or array of floats
+            Redshift after displacement / BAO compensation.
+        ra_disp: float
+            Right-ascension of the displaced position (radians).
+        dec_disp: float
+            Declination of the displaced position (radians).
+    """
+
+    def __init__(self, los_id, ra, dec, z_qso, plate, mjd, fiberid, log_lambda,
+                 weights, cont, delta, order, ivar, exposures_diff, mean_snr,
+                 mean_reso, mean_z, resolution_matrix=None,
+                 mean_resolution_matrix=None, mean_reso_pix=None,
+                 z_disp=None, ra_disp=None, dec_disp=None, r_comov_disp=None):
+        """Initializes displaced delta class instance.
+
+        Args:
+            los_id: integer
+                Thingid or Targetid of the observation.
+            ra: float
+                Right-ascension of the quasar (in radians).
+            dec: float
+                Declination of the quasar (in radians).
+            z_qso: float
+                Redshift of the quasar.
+            plate: integer
+                Plate number of the observation.
+            mjd: integer
+                Modified Julian Date of the observation.
+            fiberid: integer
+                Fiberid of the observation.
+            log_lambda: array of floats
+                Logarithm of the wavelengths (in Angs)
+            weights: array of floats
+                Pixel weights
+            cont: array of floats
+                Quasar continuum
+            delta: array of floats
+                Mean transmission fluctuation (delta field)
+            order: 0 or 1
+                Order of the log10(lambda) polynomial for the continuum fit
+            ivar: array of floats
+                Inverse variance associated to each flux
+            exposures_diff: array of floats
+                Difference between exposures
+            mean_snr: float
+                Mean signal-to-noise ratio in the forest
+            mean_reso: float
+                Mean resolution of the forest
+            mean_z: float
+                Mean redshift of the forest
+            mean_reso_pix: float
+                Mean resolution of the forest in units of pixels (FWHM)
+            mean_resolution_matrix: array of floats or None
+                Mean (over wavelength) resolution matrix for that forest
+            resolution_matrix: 2d array of floats or None
+                Wavelength dependent resolution matrix for that forest
+            z_disp: float or array of floats
+                Redshift after BAO displacement.
+            ra_disp: float
+                Displaced right-ascension in radians.
+            dec_disp: float
+                Displaced declination in radians.
+            r_comov_disp: float
+                Comoving distance of the displaced position.
+        """
+        super().__init__(los_id, ra, dec, z_qso, plate, mjd, fiberid,
+                         log_lambda, weights, cont, delta, order, ivar,
+                         exposures_diff, mean_snr, mean_reso, mean_z,
+                         resolution_matrix, mean_resolution_matrix,
+                         mean_reso_pix)
+        self.z_disp = z_disp
+        self.ra_disp = ra_disp
+        self.dec_disp = dec_disp
+        self.r_comov_disp = r_comov_disp
+
+    @classmethod
+    def from_fitsio(cls, hdu, pk1d_type=False):
+        """Initialize DeltaDisp from a Table HDU (fitsio) if displacement columns exist."""
+        # Use much of the same logic as Delta.from_fitsio, but attempt to read
+        # RA_DISP, DEC_DISP, Z_DISP columns if present.
+        header = hdu.read_header()
+
+        # new runs of picca_deltas should have a blinding keyword
+        if "BLINDING" in header:
+            blinding = header["BLINDING"]
+        else:
+            blinding = "none"
+
+        if blinding != "none":
+            delta_name = "DELTA_BLIND"
+        else:
+            delta_name = "DELTA"
+
+        delta = hdu[delta_name][:].astype(float)
+
+        if 'LOGLAM' in hdu.get_colnames():
+            log_lambda = hdu['LOGLAM'][:].astype(float)
+        elif 'LAMBDA' in hdu.get_colnames():
+            log_lambda = np.log10(hdu['LAMBDA'][:].astype(float))
+        else:
+            raise KeyError("Did not find LOGLAM or LAMBDA in delta file")
+
+        # read optional displacement columns
+        ra_disp = None
+        dec_disp = None
+        z_disp = None
+        r_comov_disp = None
+        colnames = hdu.get_colnames()
+        if 'RA_DISP' in colnames:
+            ra_disp = hdu['RA_DISP'][:].astype(float)
+        if 'DEC_DISP' in colnames:
+            dec_disp = hdu['DEC_DISP'][:].astype(float)
+        if 'Z_DISP' in colnames:
+            z_disp = hdu['Z_DISP'][:].astype(float)
+        if 'R_COMOV_DISP' in colnames:
+            r_comov_disp = hdu['R_COMOV_DISP'][:].astype(float)
+
+        # reuse Delta.from_fitsio behaviour for other fields
+        # Keep pk1d_type handling minimal: follow Delta.from_fitsio
+        if pk1d_type:
+            ivar = hdu['IVAR'][:].astype(float)
+            try:
+                exposures_diff = hdu['DIFF'][:].astype(float)
+            except (KeyError, ValueError):
+                userprint('WARNING: no DIFF in hdu while pk1d_type=True, filling with zeros.')
+                exposures_diff = np.zeros(delta.shape)
+            mean_snr = header['MEANSNR']
+            mean_reso = header['MEANRESO']
+            try:
+                mean_reso_pix = header['MEANRESO_PIX']
+            except (KeyError, ValueError):
+                mean_reso_pix = None
+
+            mean_z = header['MEANZ']
+            try:
+                resolution_matrix = hdu['RESOMAT'][:].T.astype(float)
+                if resolution_matrix is not None:
+                    mean_resolution_matrix = np.mean(resolution_matrix, axis=1)
+                else:
+                    mean_resolution_matrix = None
+            except (KeyError, ValueError):
+                resolution_matrix = None
+                mean_resolution_matrix = None
+            weights = None
+            cont = None
+        else:
+            ivar = None
+            exposures_diff = None
+            mean_snr = None
+            mean_reso = None
+            mean_z = None
+            resolution_matrix = None
+            mean_resolution_matrix = None
+            mean_reso_pix = None
+            weights = hdu['WEIGHT'][:].astype(float)
+            cont = hdu['CONT'][:].astype(float)
+
+        if 'THING_ID' in header:
+            los_id = header['THING_ID']
+            plate = header['PLATE']
+            mjd = header['MJD']
+            fiberid = header['FIBERID']
+        elif 'LOS_ID' in header:
+            los_id = header['LOS_ID']
+            plate=los_id
+            mjd=los_id
+            fiberid=los_id
+        else:
+            raise Exception("Could not find THING_ID or LOS_ID")
+
+        ra = header['RA']
+        dec = header['DEC']
+        z_qso = header['Z']
+        try:
+            order = header['ORDER']
+        except KeyError:
+            order = 1
+
+        return cls(los_id, ra, dec, z_qso, plate, mjd, fiberid, log_lambda,
+                   weights, cont, delta, order, ivar, exposures_diff, mean_snr,
+                   mean_reso, mean_z, resolution_matrix,
+                   mean_resolution_matrix, mean_reso_pix,
+               z_disp=z_disp, ra_disp=ra_disp, dec_disp=dec_disp,
+               r_comov_disp=r_comov_disp)
+
+    @classmethod
+    def from_image(cls, hdul, pk1d_type=False, z_min_qso=0, z_max_qso=10):
+        """Initialize DeltaDisp instances from Image HDU format, reading displacement grids if present."""
+        if pk1d_type:
+            raise ValueError("ImageHDU format not implemented for Pk1D forests.")
+
+        header = hdul["METADATA"].read_header()
+        N_forests = hdul["METADATA"].get_nrows()
+        Nones = np.full(N_forests, None)
+
+        # new runs of picca_deltas should have a blinding keyword
+        if "BLINDING" in header:
+            blinding = header["BLINDING"]
+        else:
+            blinding = "none"
+
+        if blinding != "none":
+            delta_name = "DELTA_BLIND"
+        else:
+            delta_name = "DELTA"
+
+        delta = hdul[delta_name].read().astype(float)
+
+        if "LOGLAM" in hdul:
+            log_lambda = hdul["LOGLAM"][:].astype(float)
+        elif "LAMBDA" in hdul:
+            log_lambda = np.log10(hdul["LAMBDA"][:].astype(float))
+        else:
+            raise KeyError("Did not find LOGLAM or LAMBDA in delta file")
+
+        # optional displacement grids
+        ra_disp_grid = None
+        dec_disp_grid = None
+        z_disp_grid = None
+        r_comov_disp_grid = None
+        if "RA_DISP" in hdul:
+            ra_disp_grid = hdul["RA_DISP"].read()
+        if "DEC_DISP" in hdul:
+            dec_disp_grid = hdul["DEC_DISP"].read()
+        if "Z_DISP" in hdul:
+            z_disp_grid = hdul["Z_DISP"].read()
+        if "R_COMOV_DISP" in hdul:
+            r_comov_disp_grid = hdul["R_COMOV_DISP"].read()
+
+        ivar = Nones
+        exposures_diff = Nones
+        mean_snr = Nones
+        mean_reso = Nones
+        mean_z = Nones
+        resolution_matrix = Nones
+        mean_resolution_matrix = Nones
+        mean_reso_pix = Nones
+        weights = hdul["WEIGHT"].read().astype(float)
+        w = weights > 0
+        cont = hdul["CONT"].read().astype(float)
+
+        if "THING_ID" in hdul["METADATA"].get_colnames():
+            los_id = hdul["METADATA"]["THING_ID"][:]
+            plate = hdul["METADATA"]["PLATE"][:]
+            mjd = hdul["METADATA"]["MJD"][:]
+            fiberid=hdul["METADATA"]["FIBERID"][:]
+        elif "LOS_ID" in hdul["METADATA"].get_colnames():
+            los_id = hdul["METADATA"]["LOS_ID"][:]
+            plate=los_id
+            mjd=los_id
+            fiberid=los_id
+        else:
+            raise Exception("Could not find THING_ID or LOS_ID")
+
+        ra = hdul["METADATA"]["RA"][:]
+        dec = hdul["METADATA"]["DEC"][:]
+        z_qso = hdul["METADATA"]["Z"][:]
+        try:
+            order = hdul["METADATA"]["ORDER"][:]
+        except (KeyError, ValueError):
+            order = np.full(N_forests, 1)
+
+        deltas = []
+        for idx, (
+            los_id_i, ra_i, dec_i, z_qso_i, plate_i, mjd_i, fiberid_i, log_lambda,
+            weights_i, cont_i, delta_i, order_i, ivar_i, exposures_diff_i, mean_snr_i,
+            mean_reso_i, mean_z_i, resolution_matrix_i,
+            mean_resolution_matrix_i, mean_reso_pix_i, w_i
+        ) in enumerate(zip(los_id, ra, dec, z_qso, plate, mjd, fiberid, repeat(log_lambda),
+                   weights, cont, delta, order, ivar, exposures_diff, mean_snr,
+                   mean_reso, mean_z, resolution_matrix,
+                   mean_resolution_matrix, mean_reso_pix, w)):
+            if z_qso_i >= z_min_qso and z_qso_i <= z_max_qso:
+                # extract per-pixel displacement arrays if present, use metadata index
+                ra_disp_i = ra_disp_grid[idx][w_i] if (ra_disp_grid is not None) else None
+                dec_disp_i = dec_disp_grid[idx][w_i] if (dec_disp_grid is not None) else None
+                z_disp_i = z_disp_grid[idx][w_i] if (z_disp_grid is not None) else None
+                r_comov_disp_i = r_comov_disp_grid[idx][w_i] if (r_comov_disp_grid is not None) else None
+                deltas.append(cls(
+                    los_id_i, ra_i, dec_i, z_qso_i, plate_i, mjd_i, fiberid_i, log_lambda[w_i],
+                    weights_i[w_i] if weights_i is not None else None,
+                    cont_i[w_i],
+                    delta_i[w_i],
+                    order_i,
+                    ivar_i[w_i] if ivar_i is not None else None,
+                    exposures_diff_i[w_i] if exposures_diff_i is not None else None,
+                    mean_snr_i, mean_reso_i, mean_z_i,
+                    resolution_matrix_i if resolution_matrix_i is not None else None,
+                    mean_resolution_matrix_i if mean_resolution_matrix_i is not None else None,
+                    mean_reso_pix_i,
+                    z_disp=z_disp_i,
+                    ra_disp=ra_disp_i,
+                    dec_disp=dec_disp_i,
+                    r_comov_disp=r_comov_disp_i
+                ))
+
+        return deltas
+
+    def get_angle_between(self, data):
+        """Compute angular separation between this displaced pixels and another DeltaDisp.
+
+        If `data` is a `DeltaDisp`, returns an (N_self, N_other) matrix of angles
+        between (`ra_disp`, `dec_disp`) pixels. Otherwise falls back to parent.
+        """
+        if isinstance(data, DeltaDisp):
+            # ensure arrays
+            ra1 = np.atleast_1d(self.ra_disp)
+            dec1 = np.atleast_1d(self.dec_disp)
+            ra2 = np.atleast_1d(data.ra_disp)
+            dec2 = np.atleast_1d(data.dec_disp)
+
+            s1 = np.sin(dec1)[:, None]
+            s2 = np.sin(dec2)[None, :]
+            c1 = np.cos(dec1)[:, None]
+            c2 = np.cos(dec2)[None, :]
+            dra = ra1[:, None] - ra2[None, :]
+            cosang = s1 * s2 + c1 * c2 * np.cos(dra)
+            np.clip(cosang, -1.0, 1.0, out=cosang)
+            return np.arccos(cosang)
+        return super().get_angle_between(data)
+
+    def rebin(self, factor, dwave=0.8):
+        """Rebin deltas by an integer factor
+
+        Args:
+            factor: int
+                Factor to rebin deltas (new_bin_size = factor * old_bin_size)
+            dwave: float
+                Delta lambda of original deltas
+        """
+        wave = 10**np.array(self.log_lambda)
+
+        start = wave.min() - dwave / 2
+        num_bins = np.ceil(((wave[-1] - wave[0]) / dwave + 1) / factor)
+
+        edges = np.arange(num_bins) * dwave * factor + start
+
+        new_indx = np.searchsorted(edges, wave)
+
+        binned_delta = np.bincount(new_indx, weights=self.delta*self.weights,
+                                   minlength=edges.size+1)[1:-1]
+        binned_weight = np.bincount(new_indx, weights=self.weights, minlength=edges.size+1)[1:-1]
+
+        mask = binned_weight != 0
+        binned_delta[mask] /= binned_weight[mask]
+
+        new_wave = (edges[1:] + edges[:-1]) / 2
+
+        self.log_lambda = np.log10(new_wave[mask])
+        self.delta = binned_delta[mask]
+        self.weights = binned_weight[mask]
