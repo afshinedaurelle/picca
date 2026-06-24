@@ -58,6 +58,9 @@ picca = [
 "picca_Pk1D_average_mean.py" = "picca.bin.picca_Pk1D_average_mean:main"
 "picca_Pk1D_cross_exposure.py" = "picca.bin.picca_Pk1D_cross_exposure:main"
 "picca_Pk1D_postprocess.py" = "picca.bin.picca_Pk1D_postprocess:main"
+# Bao reco
+"picca_disp_delta.py" = "picca.bin.picca_disp_delta:main"
+"picca_cf_disp.py" = "picca.bin.picca_cf_disp:main"
 # Add the rest here
 "picca_compute_fvoigt_hcd.py" = "picca.bin.picca_compute_fvoigt_hcd:main"
 "picca_compute_fvoigt.py" = "picca.bin.picca_compute_fvoigt:main"

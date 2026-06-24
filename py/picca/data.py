@@ -1022,9 +1022,11 @@ class DeltaDisp(Delta):
 
         new_indx = np.searchsorted(edges, wave)
 
-        binned_delta = np.bincount(new_indx, weights=self.delta*self.weights,
-                                   minlength=edges.size+1)[1:-1]
-        binned_weight = np.bincount(new_indx, weights=self.weights, minlength=edges.size+1)[1:-1]
+        weights = self.weights
+        binned_delta = np.bincount(new_indx, weights=self.delta * weights,
+                                   minlength=edges.size + 1)[1:-1]
+        binned_weight = np.bincount(new_indx, weights=weights,
+                                    minlength=edges.size + 1)[1:-1]
 
         mask = binned_weight != 0
         binned_delta[mask] /= binned_weight[mask]
@@ -1034,3 +1036,27 @@ class DeltaDisp(Delta):
         self.log_lambda = np.log10(new_wave[mask])
         self.delta = binned_delta[mask]
         self.weights = binned_weight[mask]
+
+        if self.ra_disp is not None:
+            binned_ra_disp = np.bincount(new_indx, weights=self.ra_disp * weights,
+                                         minlength=edges.size + 1)[1:-1]
+            binned_ra_disp[mask] /= binned_weight[mask]
+            self.ra_disp = binned_ra_disp[mask]
+
+        if self.dec_disp is not None:
+            binned_dec_disp = np.bincount(new_indx, weights=self.dec_disp * weights,
+                                          minlength=edges.size + 1)[1:-1]
+            binned_dec_disp[mask] /= binned_weight[mask]
+            self.dec_disp = binned_dec_disp[mask]
+
+        if self.z_disp is not None:
+            binned_z_disp = np.bincount(new_indx, weights=self.z_disp * weights,
+                                        minlength=edges.size + 1)[1:-1]
+            binned_z_disp[mask] /= binned_weight[mask]
+            self.z_disp = binned_z_disp[mask]
+
+        if self.r_comov_disp is not None:
+            binned_r_comov_disp = np.bincount(new_indx, weights=self.r_comov_disp * weights,
+                                              minlength=edges.size + 1)[1:-1]
+            binned_r_comov_disp[mask] /= binned_weight[mask]
+            self.r_comov_disp = binned_r_comov_disp[mask]

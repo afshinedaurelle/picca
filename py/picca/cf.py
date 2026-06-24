@@ -249,7 +249,7 @@ def compute_xi(healpixs):
                 # z[:len(rebin_z)] += rebin_z
                 # num_pairs[:len(rebin_num_pairs)] += rebin_num_pairs.astype(int)
             setattr(delta1, "neighbours", None)
-
+    
     w = weights > 0
     xi[w] /= weights[w]
     r_par[w] /= weights[w]
@@ -448,13 +448,13 @@ def compute_xi_disp(healpixs):
                     same_half_plate = False
                 if ang_correlation:
                     compute_xi_forest_pairs_fast_disp(
-                        delta1.z,
+                        delta1.z_disp,
                         10.0**delta1.log_lambda,
                         10.0**delta1.log_lambda,
                         delta1.weights,
                         delta1.delta,
                         delta1.z_qso,
-                        delta2.z,
+                        delta2.z_disp,
                         10.0**delta2.log_lambda,
                         10.0**delta2.log_lambda,
                         delta2.weights,
@@ -471,7 +471,7 @@ def compute_xi_disp(healpixs):
                     )
                 else:
                     compute_xi_forest_pairs_fast_disp(
-                        delta1.z,
+                        delta1.z_disp,
                         #change r_comov and dist_m for disp version
                         delta1.r_comov_disp,
                         #Omega k = 0 so dist_m_disp = r_comov_disp
@@ -479,9 +479,11 @@ def compute_xi_disp(healpixs):
                         delta1.weights,
                         delta1.delta,
                         delta1.z_qso,
-                        delta2.z,
-                        delta2.r_comov,
-                        delta2.dist_m,
+                        delta2.z_disp,
+                        #change r_comov and dist_m for disp version
+                        delta2.r_comov_disp,
+                        #Omega k = 0 so dist_m_disp = r_comov_disp
+                        delta2.r_comov_disp,
                         delta2.weights,
                         delta2.delta,
                         delta2.z_qso,
@@ -563,8 +565,8 @@ def compute_xi_forest_pairs_fast_disp(
             Delta field for forest 2
         z_qso_2: float
             Redshift of QSO 2
-        ang: float
-            Angular separation between pixels in forests 1 and 2
+        ang: array of float, shape (len(z1), len(z2))
+            Angular separation matrix between pixels in forests 1 and 2
         same_half_plate: bool
             Flag to determine if the two forests are on the same half plate
         rebin_weight: The weight of the correlation function pixels
@@ -583,14 +585,14 @@ def compute_xi_forest_pairs_fast_disp(
         if weights1[i] == 0:
             continue
 
-        if (zerr_cut_deg is not None) and (ang < zerr_cut_deg * np.pi / 180.0):
-            # mean redshift of quasar-pixel pair
-            z_qF = 0.5 * (z1[i] + z_qso_2)
-            # velocity separation between pixel 1 and backgroud quasar 2
-            dv_kms = np.abs(z1[i] - z_qso_2) / (1 + z_qF)
-            dv_kms *= constants.SPEED_LIGHT
-            if dv_kms < zerr_cut_kms:
-                continue
+        if (zerr_cut_deg is not None):
+                # mean redshift of quasar-pixel pair
+                z_qF = 0.5 * (z1[i] + z_qso_2)
+                # velocity separation between pixel 1 and backgroud quasar 2
+                dv_kms = np.abs(z1[i] - z_qso_2) / (1 + z_qF)
+                dv_kms *= constants.SPEED_LIGHT
+                if dv_kms < zerr_cut_kms:
+                    continue
 
         for j in range(z2.size):
             if weights2[j] == 0:
@@ -603,7 +605,7 @@ def compute_xi_forest_pairs_fast_disp(
             ):
                 continue
 
-            if (zerr_cut_deg is not None) and (ang < zerr_cut_deg * np.pi / 180.0):
+            if (zerr_cut_deg is not None) and (ang[i, j] < zerr_cut_deg * np.pi / 180.0):
                 # mean redshift of quasar-pixel pair
                 z_qF = 0.5 * (z2[j] + z_qso_1)
                 # velocity separation between pixel 1 and backgroud quasar 2
@@ -616,16 +618,20 @@ def compute_xi_forest_pairs_fast_disp(
                 r_par = r_comov1[i] / r_comov2[j]
                 if not x_correlation and r_par < 1.0:
                     r_par = 1.0 / r_par
-                r_trans = ang
+                r_trans = ang[i, j]
             else:
                 r_par = (r_comov1[i] - r_comov2[j]) * np.cos(ang[i, j] / 2)
                 r_trans = (dist_m1[i] + dist_m2[j]) * np.sin(ang[i, j] / 2)
                 if rmu_binning:
                     r_trans = np.sqrt(r_trans**2 + r_par**2)
+                    if r_trans == 0.0:
+                        continue
                     r_par /= r_trans
                 if not x_correlation:
                     r_par = np.abs(r_par)
 
+            if not np.isfinite(r_par) or not np.isfinite(r_trans):
+                continue
             if r_par >= r_par_max or r_trans >= r_trans_max or r_par < r_par_min:
                 continue
 
@@ -772,6 +778,512 @@ def compute_dmat(healpixs):
 
 @njit
 def compute_dmat_forest_pairs_fast(
+    log_lambda1,
+    log_lambda2,
+    r_comov1,
+    r_comov2,
+    dist_m1,
+    dist_m2,
+    z1,
+    z2,
+    weights1,
+    weights2,
+    z_qso_1,
+    z_qso_2,
+    ang,
+    weights_dmat,
+    dmat,
+    r_par_eff,
+    r_trans_eff,
+    z_eff,
+    weight_eff,
+    same_half_plate,
+    order1,
+    order2,
+):
+
+    # -- First, determine how many relevant pixel pairs for speed up
+    num_pairs = 0
+    for i in range(z1.size):
+        if weights1[i] == 0:
+            continue
+
+        if (zerr_cut_deg is not None) and (ang < zerr_cut_deg * np.pi / 180.0):
+            # mean redshift of quasar-pixel pair
+            z_qF = 0.5 * (z1[i] + z_qso_2)
+            # velocity separation between pixel 1 and backgroud quasar 2
+            dv_kms = np.abs(z1[i] - z_qso_2) / (1 + z_qF)
+            dv_kms *= constants.SPEED_LIGHT
+            if dv_kms < zerr_cut_kms:
+                continue
+
+        for j in range(z2.size):
+            if weights2[j] == 0:
+                continue
+
+            if (zerr_cut_deg is not None) and (ang < zerr_cut_deg * np.pi / 180.0):
+                # mean redshift of quasar-pixel pair
+                z_qF = 0.5 * (z2[j] + z_qso_1)
+                # velocity separation between pixel 1 and backgroud quasar 2
+                dv_kms = np.abs(z2[j] - z_qso_1) / (1 + z_qF)
+                dv_kms *= constants.SPEED_LIGHT
+                if dv_kms < zerr_cut_kms:
+                    continue
+
+            r_par = (r_comov1[i] - r_comov2[j]) * np.cos(ang / 2)
+            r_trans = (dist_m1[i] + dist_m2[j]) * np.sin(ang / 2)
+            if rmu_binning:
+                r_trans = np.sqrt(r_trans**2 + r_par**2)
+                r_par /= r_trans
+            if not x_correlation:
+                r_par = np.abs(r_par)
+            if r_par >= r_par_max or r_trans >= r_trans_max or r_par < r_par_min:
+                continue
+            if remove_same_half_plate_close_pairs and same_half_plate:
+                if np.abs(r_par) < (r_par_max - r_par_min) / num_bins_r_par:
+                    continue
+            num_pairs += 1
+
+    if num_pairs == 0:
+        return
+
+    # Compute useful auxiliar variables to speed up computation of eta
+    # (equation 6 of du Mas des Bourboux et al. 2020)
+
+    # denominator second term in equation 6 of du Mas des Bourboux et al. 2020
+    sum_weights1 = weights1.sum()
+    sum_weights2 = weights2.sum()
+
+    # mean of log_lambda
+    mean_log_lambda1 = np.sum(log_lambda1 * weights1) / sum_weights1
+    mean_log_lambda2 = np.sum(log_lambda2 * weights2) / sum_weights2
+
+    # log_lambda minus its mean
+    log_lambda_minus_mean1 = log_lambda1 - mean_log_lambda1
+    log_lambda_minus_mean2 = log_lambda2 - mean_log_lambda2
+
+    # denominator third term in equation 6 of du Mas des Bourboux et al. 2020
+    sum_weights_square_log_lambda_minus_mean1 = (
+        weights1 * log_lambda_minus_mean1**2
+    ).sum()
+    sum_weights_square_log_lambda_minus_mean2 = (
+        weights2 * log_lambda_minus_mean2**2
+    ).sum()
+
+    # auxiliar variables to loop over distortion matrix bins
+    num_pixels1 = len(log_lambda1)
+    num_pixels2 = len(log_lambda2)
+
+    eta1 = np.zeros(num_model_bins_r_par * num_model_bins_r_trans * num_pixels1)
+    eta2 = np.zeros(num_model_bins_r_par * num_model_bins_r_trans * num_pixels2)
+    eta3 = np.zeros(num_model_bins_r_par * num_model_bins_r_trans * num_pixels1)
+    eta4 = np.zeros(num_model_bins_r_par * num_model_bins_r_trans * num_pixels2)
+    eta5 = np.zeros(num_model_bins_r_par * num_model_bins_r_trans)
+    eta6 = np.zeros(num_model_bins_r_par * num_model_bins_r_trans)
+    eta7 = np.zeros(num_model_bins_r_par * num_model_bins_r_trans)
+    eta8 = np.zeros(num_model_bins_r_par * num_model_bins_r_trans)
+
+    # -- Notice that the dtype is numba.int32
+
+    # set default to -1 to make sure all used entries are well defined
+    all_selected_data_bins = -1 * np.ones(num_pairs, dtype=int32)
+    all_selected_model_bins = np.zeros(num_pairs, dtype=int32)
+    all_selected_i = np.zeros(num_pairs, dtype=int32)
+    all_selected_j = np.zeros(num_pairs, dtype=int32)
+
+    # this can be a larger set than all_selected_model_bins
+    # when we are considering redshift bins
+    all_model_bins = np.zeros(num_pairs, dtype=int32)
+
+    counter_of_selected_pairs = 0
+    counter_of_pairs = 0
+    for i in range(z1.size):
+        if weights1[i] == 0:
+            continue
+
+        i_selected = True
+
+        if (zerr_cut_deg is not None) and (ang < zerr_cut_deg * np.pi / 180.0):
+            # mean redshift of quasar-pixel pair
+            z_qF = 0.5 * (z1[i] + z_qso_2)
+            # velocity separation between pixel 1 and backgroud quasar 2
+            dv_kms = np.abs(z1[i] - z_qso_2) / (1 + z_qF)
+            dv_kms *= constants.SPEED_LIGHT
+            if dv_kms < zerr_cut_kms:
+                i_selected = False  # keep going because can contribute to continuum
+
+        for j in range(z2.size):
+            if weights2[j] == 0:
+                continue
+
+            z = (z1[i] + z2[j]) / 2
+
+            j_selected = True
+
+            if (z_min_pairs is not None and z < z_min_pairs) or (
+                z_max_pairs is not None and z > z_max_pairs
+            ):
+                j_selected = False  # keep going because can contribute to continuum
+
+            if (zerr_cut_deg is not None) and (ang < zerr_cut_deg * np.pi / 180.0):
+                # mean redshift of quasar-pixel pair
+                z_qF = 0.5 * (z2[j] + z_qso_1)
+                # velocity separation between pixel 1 and backgroud quasar 2
+                dv_kms = np.abs(z2[j] - z_qso_1) / (1 + z_qF)
+                dv_kms *= constants.SPEED_LIGHT
+                if dv_kms < zerr_cut_kms:
+                    j_selected = False  # keep going because can contribute to continuum
+
+            r_par = (r_comov1[i] - r_comov2[j]) * np.cos(ang / 2)
+            r_trans = (dist_m1[i] + dist_m2[j]) * np.sin(ang / 2)
+            if rmu_binning:
+                r_trans = np.sqrt(r_trans**2 + r_par**2)
+                r_par /= r_trans
+            if not x_correlation:
+                r_par = np.abs(r_par)
+            if r_par >= r_par_max or r_trans >= r_trans_max or r_par < r_par_min:
+                continue  # outside of model range, so not in matrix
+            if remove_same_half_plate_close_pairs and same_half_plate:
+                if np.abs(r_par) < (r_par_max - r_par_min) / num_bins_r_par:
+                    j_selected = False  # keep going because can contribute to continuum
+
+            weights12 = weights1[i] * weights2[j]
+
+            # default cf.alpha = args.z_evol = 2.9
+            # cf.alpha2 = cf.alpha for auto-correlation
+            # and cf.alpha2 = args.z_evol2 = 2.9 for cross-correlation with other deltas
+            # this scale factor applies to all of the eta terms
+            # it depends on i and j so it cannot be factored out
+            if redshift_evolution_in_distortion_matrix:
+                zfac = (((1 + z1[i]) / (1 + z_ref)) ** (alpha - 1)) * (
+                    ((1 + z2[j]) / (1 + z_ref)) ** (alpha2 - 1)
+                )
+            else:
+                zfac = 1.0
+
+            bins_r_par = np.floor(
+                (r_par - r_par_min) / (r_par_max - r_par_min) * num_bins_r_par
+            )
+            bins_r_trans = np.floor(r_trans / r_trans_max * num_bins_r_trans)
+            bins = int32(bins_r_trans + num_bins_r_trans * bins_r_par)
+            model_bins_r_par = np.floor(
+                (r_par - r_par_min) / (r_par_max - r_par_min) * num_model_bins_r_par
+            )
+            model_bins_r_trans = np.floor(
+                r_trans / r_trans_max * num_model_bins_r_trans
+            )
+            model_bins = int32(
+                model_bins_r_trans + num_model_bins_r_trans * model_bins_r_par
+            )
+
+            all_model_bins[counter_of_pairs] = model_bins
+            counter_of_pairs += 1
+
+            if i_selected and j_selected:
+                # -- This will be used later to fill the distortion matrix
+                all_selected_model_bins[counter_of_selected_pairs] = model_bins
+                all_selected_data_bins[counter_of_selected_pairs] = bins
+                all_selected_i[counter_of_selected_pairs] = i
+                all_selected_j[counter_of_selected_pairs] = j
+                counter_of_selected_pairs += 1
+
+                # -- Fill effective quantities (r_par, r_trans, z_eff, weight_eff)
+                r_par_eff[model_bins] += weights12 * r_par
+                r_trans_eff[model_bins] += weights12 * r_trans
+                z_eff[model_bins] += weights12 * z
+                weight_eff[model_bins] += weights12
+                weights_dmat[bins] += weights12
+
+            # Combining equation 21 and equation 6 of du Mas des Bourboux et al. 2020
+            # we find an equation with 9 terms comming from the product of two eta
+            # The variables below stand for 8 of these 9 terms (the first one is
+            # pretty trivial)
+
+            """
+            We write the full development here (see eq. 20,21,6 of dMdB20)
+            xi^{distort}_A = sum_B D_AB xi^{true}_B
+            D_AB = 1/W_A sum_{ij in A} w_i w_j sum_{kp in B} ( Eta_ik Eta_jp )
+            Eta_ik = deltakron_ik - w_k/sw - w_k dll_i dll_k / swsll
+
+            where dll_i = log_lambda_minus_mean_i
+            and swsll   = sum_weights_square_log_lambda_minus_mean
+            and sw      = sum_all_weight
+            The eta terms in the following do not correspond to the Eta of dMdB20
+            but come from the following development
+
+            Ignoring the z factor for now, and only for order1==1 and order2==1
+
+            W_A D_AB
+            = sum_{ij} w_i*w_j*
+                sum_{kp} ( deltakron_ik - w1_k/sw1 - w1_k*dll1_i*dll1_k / swsll1)
+                       * ( deltakron_jp - w2_p/sw2 - w2_p*dll2_j*dll2_p / swsll2)
+            = sum_{ij} w_i*w_j*(
+                1  (identity term)
+                - sum_p w2_p/sw2                            = - sum_p eta1_p
+                - sum_k w1_k/sw1                            = - sum_p eta2_p
+                + sum_kp (w1_k*w2_p)/(sw1*sw2)              = + sum_kp eta5_kp
+                - sum_p w2_p*dll2_j*dll2_p/swsll2           = - sum_p eta3_p*dll2_j
+                + sum_kp w1_k/sw1*w2_p*dll2_j*dll2_p/swsll2 = + sum_kp eta6_kp*dll2_j
+                - sum_k w1_k*dll1_i*dll1_k/swsll1           = - sum_k eta4_k*dll1_i
+                + sum_kp w2_p/sw2*w1_k*dll1_i*dll1_k/swsll1 = + sum_kp eta7_kp*dll1_i
+                + sum_kp w1_k*dll1_i*dll1_k/swsll1
+                         * w2_p*dll2_j*dll2_p/swsll2        = + sum_kp eta8_kp
+                                                                  *dll1_i*dll1_j
+            in case of a selection of pairs per redshift bin,
+            we want to select on i,j (indices of the deltas of the pairs)
+            but NOT k,p (indices of all the pairs in the forests used for continuum
+            fitting).
+            however the algorithm loops only once through the indices, so
+            we have to keep track of which term to keep and which term to discard
+            when outside of the selection
+
+            """
+
+            # first eta, first term: kronecker delta
+            # second eta, second term: weight/sum(weights)
+            eta1[i + num_pixels1 * model_bins] += zfac * weights2[j] / sum_weights2
+
+            # first eta, second term: weight/sum(weights)
+            # second eta, first term: kronecker delta
+            eta2[j + num_pixels2 * model_bins] += zfac * weights1[i] / sum_weights1
+
+            # first eta, second term: weight/sum(weights)
+            # second eta, second term: weight/sum(weights)
+            eta5[model_bins] += zfac * weights12 / sum_weights1 / sum_weights2
+
+            if order2 == 1:
+                # first eta, first term: kronecker delta
+                # second eta, third term: (non-zero only for order=1)
+                #   weight*(Lambda-bar(Lambda))*(Lambda-bar(Lambda))/
+                #   sum(weight*(Lambda-bar(Lambda)**2))
+                eta3[i + num_pixels1 * model_bins] += (
+                    zfac
+                    * weights2[j]
+                    * log_lambda_minus_mean2[j]
+                    / sum_weights_square_log_lambda_minus_mean2
+                )
+
+                # first eta, second term: weight/sum(weights)
+                # second eta, third term: (non-zero only for order=1)
+                #   weight*(Lambda-bar(Lambda))*(Lambda-bar(Lambda))/
+                #   sum(weight*(Lambda-bar(Lambda)**2))
+                eta6[model_bins] += (
+                    zfac
+                    * weights1[i]
+                    / sum_weights1
+                    * (
+                        weights2[j]
+                        * log_lambda_minus_mean2[j]
+                        / sum_weights_square_log_lambda_minus_mean2
+                    )
+                )
+            if order1 == 1:
+                # first eta, third term: (non-zero only for order=1)
+                #   weight*(Lambda-bar(Lambda))*(Lambda-bar(Lambda))/
+                #   sum(weight*(Lambda-bar(Lambda)**2))
+                # second eta, first term: kronecker delta
+                eta4[j + num_pixels2 * model_bins] += (
+                    zfac
+                    * weights1[i]
+                    * log_lambda_minus_mean1[i]
+                    / sum_weights_square_log_lambda_minus_mean1
+                )
+                # first eta, third term: (non-zero only for order=1)
+                #   weight*(Lambda-bar(Lambda))*(Lambda-bar(Lambda))/
+                #   sum(weight*(Lambda-bar(Lambda)**2))
+                # second eta, second term: weight/sum(weights)
+                eta7[model_bins] += (
+                    zfac
+                    * weights2[j]
+                    / sum_weights2
+                    * (
+                        weights1[i]
+                        * log_lambda_minus_mean1[i]
+                        / sum_weights_square_log_lambda_minus_mean1
+                    )
+                )
+                if order2 == 1:
+                    # first eta, third term: (non-zero only for order=1)
+                    #   weight*(Lambda-bar(Lambda))*(Lambda-bar(Lambda))/
+                    #   sum(weight*(Lambda-bar(Lambda)**2))
+                    # second eta, third term: (non-zero only for order=1)
+                    #   weight*(Lambda-bar(Lambda))*(Lambda-bar(Lambda))/
+                    #   sum(weight*(Lambda-bar(Lambda)**2)
+                    eta8[model_bins] += (
+                        zfac
+                        * weights1[i]
+                        * log_lambda_minus_mean1[i]
+                        * weights2[j]
+                        * log_lambda_minus_mean2[j]
+                        / sum_weights_square_log_lambda_minus_mean1
+                        / sum_weights_square_log_lambda_minus_mean2
+                    )
+
+    # Now add all the contributions together
+    unique_bins_model = np.unique(
+        all_model_bins
+    )  # includes bins outside of redshift bin
+
+    num_selected_pairs = counter_of_selected_pairs
+    for pair in range(num_selected_pairs):
+        i = all_selected_i[pair]
+        j = all_selected_j[pair]
+        bins = all_selected_data_bins[pair]
+        if bins < 0:
+            raise IndexError("negative bin index")
+        model_bins = all_selected_model_bins[pair]
+        weights12 = weights1[i] * weights2[j]
+        # first eta, first term: kronecker delta
+        # second eta, first term: kronecker delta
+        dmat_bin = model_bins + num_model_bins_r_par * num_model_bins_r_trans * bins
+        # default cf.alpha = args.z_evol = 2.9
+        # cf.alpha2 = cf.alpha for auto-correlation
+        # and cf.alpha2 = args.z_evol2 = 2.9 for cross-correlation with other deltas
+        # this scale factor was applied to all of the eta terms above
+        # but not yet to the first term
+        if redshift_evolution_in_distortion_matrix:
+            zfac = (((1 + z1[i]) / (1 + z_ref)) ** (alpha - 1)) * (
+                ((1 + z2[j]) / (1 + z_ref)) ** (alpha2 - 1)
+            )
+        else:
+            zfac = 1
+        dmat[dmat_bin] += weights12 * zfac
+
+        # rest of the terms
+        for k in unique_bins_model:  # includes bins outside of redshift bin
+            dmat_bin = k + num_model_bins_r_par * num_model_bins_r_trans * bins
+            dmat[dmat_bin] += weights12 * (
+                eta5[k]
+                + +eta6[k] * log_lambda_minus_mean2[j]
+                + +eta7[k] * log_lambda_minus_mean1[i]
+                + +eta8[k] * log_lambda_minus_mean1[i] * log_lambda_minus_mean2[j]
+                - eta1[i + num_pixels1 * k]
+                - eta2[j + num_pixels2 * k]
+                - eta3[i + num_pixels1 * k] * log_lambda_minus_mean2[j]
+                - eta4[j + num_pixels2 * k] * log_lambda_minus_mean1[i]
+            )
+
+
+def compute_dmat_disp(healpixs):
+    """Computes the distortion matrix for each of the healpixs.
+
+    Args:
+        healpixs: array of ints
+            List of healpix numbers
+
+    Returns:
+        The following variables:
+            weights_dmat: Total weight in the distortion matrix pixels
+            dmat: The distortion matrix
+            r_par_eff: Effective parallel distance of the distortion matrix
+                pixels
+            r_trans_eff: Effective transverse distance of the distortion matrix
+                pixels
+            z_eff: Effective redshift of the distortion matrix pixels
+            weight_eff: Effective weight of the distortion matrix pixels
+            num_pairs: Total number of pairs
+            num_pairs_used: Number of used pairs
+    """
+    dmat = np.zeros(
+        num_bins_r_par
+        * num_bins_r_trans
+        * num_model_bins_r_trans
+        * num_model_bins_r_par
+    )
+    weights_dmat = np.zeros(num_bins_r_par * num_bins_r_trans)
+    r_par_eff = np.zeros(num_model_bins_r_trans * num_model_bins_r_par)
+    r_trans_eff = np.zeros(num_model_bins_r_trans * num_model_bins_r_par)
+    z_eff = np.zeros(num_model_bins_r_trans * num_model_bins_r_par)
+    weight_eff = np.zeros(num_model_bins_r_trans * num_model_bins_r_par)
+
+    num_pairs = 0
+    num_pairs_used = 0
+    for healpix in healpixs:
+        for delta1 in data[healpix]:
+            with lock:
+                xicounter = round(counter.value * 100.0 / num_data, 2)
+                if counter.value % 1000 == 0:
+                    userprint(("computing xi: {}%").format(xicounter))
+                counter.value += 1
+
+            order1 = delta1.order
+            r_comov1 = delta1.r_comov_disp
+            dist_m1 = r_comov1
+            weights1 = delta1.weights
+            log_lambda1 = delta1.log_lambda
+            z1 = delta1.z_disp
+            w = np.random.rand(len(delta1.neighbours)) > reject
+            num_pairs += len(delta1.neighbours)
+            num_pairs_used += w.sum()
+            for delta2 in np.array(delta1.neighbours)[w]:
+                if remove_same_half_plate_close_pairs:
+                    if isinstance(delta1.fiberid, str) or isinstance(
+                        delta2.fiberid, str
+                    ):
+                        raise RuntimeError(
+                            "Trying to figure out if two spectra "
+                            "come from the same half plate but "
+                            "combined reobservations were given"
+                        )
+                    same_half_plate = (delta1.plate == delta2.plate) and (
+                        (delta1.fiberid <= 500 and delta2.fiberid <= 500)
+                        or (delta1.fiberid > 500 and delta2.fiberid > 500)
+                    )
+                else:
+                    same_half_plate = False
+                order2 = delta2.order
+                ang = delta1.get_angle_between(delta2)
+                r_comov2 = delta2.r_comov_disp
+                dist_m2 = r_comov2
+                weights2 = delta2.weights
+                log_lambda2 = delta2.log_lambda
+                z2 = delta2.z_disp
+                z_qso_1 = delta1.z_qso
+                z_qso_2 = delta2.z_qso
+                compute_dmat_forest_pairs_fast_disp(
+                    log_lambda1,
+                    log_lambda2,
+                    r_comov1,
+                    r_comov2,
+                    dist_m1,
+                    dist_m2,
+                    z1,
+                    z2,
+                    weights1,
+                    weights2,
+                    z_qso_1,
+                    z_qso_2,
+                    ang,
+                    weights_dmat,
+                    dmat,
+                    r_par_eff,
+                    r_trans_eff,
+                    z_eff,
+                    weight_eff,
+                    same_half_plate,
+                    order1,
+                    order2,
+                )
+            setattr(delta1, "neighbours", None)
+
+    dmat = dmat.reshape(
+        num_bins_r_par * num_bins_r_trans, num_model_bins_r_par * num_model_bins_r_trans
+    )
+
+    return (
+        weights_dmat,
+        dmat,
+        r_par_eff,
+        r_trans_eff,
+        z_eff,
+        weight_eff,
+        num_pairs,
+        num_pairs_used,
+    )
+
+
+@njit
+def compute_dmat_forest_pairs_fast_disp(
     log_lambda1,
     log_lambda2,
     r_comov1,

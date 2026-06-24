@@ -407,6 +407,7 @@ def main(cmdargs=None):
         rebin_factor=args.rebin_factor,
         z_min_qso=args.z_min_sources,
         z_max_qso=args.z_max_sources,
+        disp=True,
     )
     del z_max
     cf.data = data
@@ -459,11 +460,12 @@ def main(cmdargs=None):
     # compute correlation function, use pool to parallelize
     cf.counter = Value("i", 0)
     cf.lock = Lock()
-    cpu_data = {healpix: [healpix] for healpix in data}
+    cpu_data = {healpix: [healpix] for healpix in sorted(data)}
     context = multiprocessing.get_context("fork")
     pool = context.Pool(processes=args.nproc)
     correlation_function_data = pool.map(corr_func, sorted(cpu_data.values()))
     pool.close()
+    pool.join()
 
     t2 = time.time()
     userprint(

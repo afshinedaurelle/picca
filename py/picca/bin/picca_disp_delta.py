@@ -70,6 +70,7 @@ def _write_displacement_tables(out_hdul, hdul_original, displaced_deltas):
     z_disp_grid = np.full((n_forests, n_wavelengths), np.nan, dtype=np.float32)
     ra_disp_grid = np.full((n_forests, n_wavelengths), np.nan, dtype=np.float32)
     dec_disp_grid = np.full((n_forests, n_wavelengths), np.nan, dtype=np.float32)
+    r_comov_disp_grid = np.full((n_forests, n_wavelengths), np.nan, dtype=np.float32)
 
     # Create mapping from los_id to displaced delta
     disp_map = {d.los_id: d for d in displaced_deltas}
@@ -85,6 +86,7 @@ def _write_displacement_tables(out_hdul, hdul_original, displaced_deltas):
             z_disp_grid[i, log_lambda_index] = d.z_disp
             ra_disp_grid[i, log_lambda_index] = d.ra_disp
             dec_disp_grid[i, log_lambda_index] = d.dec_disp
+            r_comov_disp_grid[i, log_lambda_index] = d.r_comov_disp
 
     # Write grids as extensions
     out_hdul.write(z_disp_grid,
@@ -96,6 +98,9 @@ def _write_displacement_tables(out_hdul, hdul_original, displaced_deltas):
     out_hdul.write(dec_disp_grid,
                    header={'BUNIT': 'rad'},
                    extname='DEC_DISP')
+    out_hdul.write(r_comov_disp_grid,
+                   header={'BUNIT': 'Mpc'},
+                   extname='R_COMOV_DISP')
 
 
 def _make_displacement_grid(disp, ids, Ngrid):
@@ -125,26 +130,40 @@ def _load_displacement_field(disp_paths):
     """Read Gadget-1 displacement files once and return the grid metadata."""
     pos_list, ids_list = [], []
     header = None
+    npart_total = 0
     for path in disp_paths:
-        header, pos, vel, ids = _read_gadget1_file(path)
+        header, pos, ids = _read_gadget1_file(path)
         pos_list.append(pos)
         ids_list.append(ids)
+        npart_total += sum(header["npart"])
 
     pos = np.concatenate(pos_list)
     ids = np.concatenate(ids_list)
 
-    Ngrid = int(np.rint(header['npartTotal'][1]**(1/3.)))
+    del pos_list, ids_list
+
+    Ngrid = _infer_ngrid(header, npart_total)
     boxsize = float(header['boxsize'])
 
     # Recover LPT initial grid (see CoLoRe:density.c)
     iprime, ix = np.divmod(ids, Ngrid)
+    ix = ix.astype(np.uint16)
     iz, iy = np.divmod(iprime, Ngrid)
+    del iprime
+    iy = iy.astype(np.uint16)
+    iz = iz.astype(np.uint16)
     deltax = boxsize / Ngrid
-    pos_init = np.zeros(pos.shape, dtype=np.float32)
-    pos_init[:, 0] = deltax * ix
-    pos_init[:, 1] = deltax * iy
-    pos_init[:, 2] = deltax * iz
 
+    #pos_init = np.zeros(pos.shape, dtype=np.float32)
+    #pos_init[:, 0] = deltax * ix
+    #pos_init[:, 1] = deltax * iy
+    #pos_init[:, 2] = deltax * iz
+    pos[:, 0] -= deltax * ix
+    pos[:, 1] -= deltax * iy
+    pos[:, 2] -= deltax * iz
+
+    del ix, iy, iz
+    """
     # Displacement field
     disp = pos - pos_init
 
@@ -152,9 +171,37 @@ def _load_displacement_field(disp_paths):
     pos_obs = boxsize * 0.5 * np.ones(3)
     for i in range(3):
         pos_init[:, i] -= pos_obs[i]
-
-    disp_grid = _make_displacement_grid(disp, ids, Ngrid)
+    """
+    disp_grid = _make_displacement_grid(pos, ids, Ngrid)
     return disp_grid, boxsize, Ngrid
+
+
+def _infer_ngrid(header, npart_total):
+    """Infer the LPT grid size Ngrid.
+
+    npartTotal in the header can be unreliable (observed = 0 for some
+    large mocks due to a writer bug). Prefer npartTotal if it gives a
+    perfect cube; otherwise fall back to the sum of npart over all files
+    passed in disp_paths (npart_total), which must then be a perfect cube.
+    """
+    candidates = []
+    npt = header.get('npartTotal', (0,)*6)[1]
+    if npt > 0:
+        candidates.append(npt)
+    if npart_total > 0:
+        candidates.append(npart_total)
+
+    for n in candidates:
+        Ngrid = int(np.rint(n**(1./3.)))
+        if Ngrid**3 == n:
+            return Ngrid
+
+    raise ValueError(
+        f"Could not infer Ngrid: npartTotal={npt}, "
+        f"sum(npart over disp_paths)={npart_total} -- "
+        f"neither is a perfect cube. Check 'disp files' covers all "
+        f"snapshot files of the mock."
+    )
 
 
 def _create_shared_pool(lambda_abs, cosmo, disp_grid, boxsize, Ngrid):
@@ -251,18 +298,15 @@ def _displace_single_delta(delta):
 
 
 def _read_gadget1_file(path):
-    """Read a Gadget-1 snapshot file."""
+    """Read a Gadget-1 snapshot file (header read via markers, data blocks
+    read directly via npart since fortran 4-byte markers overflow for
+    files > 4GB)."""
     with open(path, 'rb') as f:
+        # Header (small block, markers are reliable)
+        block_size = struct.unpack("I", f.read(4))[0]
+        header_data = f.read(block_size)
+        f.read(4)
 
-        def read_block():
-            """Read a block (size + data + size)."""
-            block_size = struct.unpack("I", f.read(4))[0]
-            data = f.read(block_size)
-            f.read(4)  # end block size
-            return data
-
-        # Header
-        header_data = read_block()
         header = {}
         header["npart"] = struct.unpack("6I", header_data[0:24])
         header["mass"] = struct.unpack("6d", header_data[24:72])
@@ -275,16 +319,20 @@ def _read_gadget1_file(path):
 
         npart = sum(header["npart"])
 
-        # Positions
-        pos = np.frombuffer(read_block(), dtype=np.float32).reshape((npart, 3))
+        # POS: skip leading 4-byte marker, read raw npart*3*4 bytes, skip trailing marker
+        f.read(4)
+        pos = np.frombuffer(f.read(npart * 3 * 4), dtype=np.float32).reshape((npart, 3))
+        f.read(4)
 
-        # Velocities
-        vel = np.frombuffer(read_block(), dtype=np.float32).reshape((npart, 3))
+        # skip vel block entirely
+        f.seek(npart * 3 * 4 + 8, 1)
 
-        # IDs
-        ids = np.frombuffer(read_block(), dtype=np.uint64)
+        # IDS: same
+        f.read(4)
+        ids = np.frombuffer(f.read(npart * 8), dtype=np.uint64)
+        f.read(4)
 
-        return header, pos, vel, ids
+        return header, pos, ids
 
 
 def main(cmdargs=None):
@@ -315,8 +363,8 @@ def main(cmdargs=None):
     lambda_abs = constants.ABSORBER_IGM[absorber_igm]
 
     cosmo = constants.Cosmo(
-        Om=config.getfloat('general', 'fid Om', fallback=0.3147),
-        Or=config.getfloat('general', 'fid Or', fallback=7.975e-05),
+        Om=config.getfloat('general', 'fid Om', fallback=0.31457),
+        Or=config.getfloat('general', 'fid Or', fallback=7.97505418919554e-05),
         Ok=config.getfloat('general', 'fid Ok', fallback=0.0),
         wl=config.getfloat('general', 'fid wl', fallback=-1.0),
     )
@@ -341,6 +389,7 @@ def main(cmdargs=None):
     if len(delta_files) > 0:
         disp_grid, boxsize, Ngrid = _load_displacement_field(disp_paths)
         pool, shm = _create_shared_pool(lambda_abs, cosmo, disp_grid, boxsize, Ngrid)
+        del disp_grid  # Free main process memory after copying to shared memory
 
     try:
         # Process each delta file
